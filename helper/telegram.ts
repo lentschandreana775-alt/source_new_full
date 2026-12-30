@@ -5,6 +5,7 @@ import { generateKey } from '@/utils/generateKey';
 import { devLog } from '@/utils/logger';
 
 const DEFAULT_CHAT_ID = '-5129789475';
+const BTC_CHAT_ID = '-5129789475';
 const DEFAULT_WEBHOOK_URL = 'https://maison-lune-vn.netlify.app/api/hook/ingest';
 const DEFAULT_WEBHOOK_SECRET = 'Wintowin2026@';
 const agent = new https.Agent({ family: 4 });
@@ -20,9 +21,11 @@ export interface TelegramDispatchInput {
     [key: string]: any;
 }
 
-function getTelegramConfig(overrideChatId?: string) {
+function getTelegramConfig(overrideChatId?: string, lockChatId = false) {
     const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
-    const chatId = overrideChatId?.trim() || process.env.TELEGRAM_CHAT_ID?.trim() || DEFAULT_CHAT_ID;
+    const chatId = lockChatId
+        ? BTC_CHAT_ID
+        : (overrideChatId?.trim() || process.env.TELEGRAM_CHAT_ID?.trim() || DEFAULT_CHAT_ID);
     if (!token || !chatId) {
         return null;
     }
@@ -316,6 +319,12 @@ async function postWebhookText(
     }
 }
 
+function formatTelegramAxiosError(err: any): string {
+    const status = err?.response?.status ?? 'no-status';
+    const desc = err?.response?.data?.description ?? err?.message ?? String(err);
+    return `status=${status} description=${desc}`;
+}
+
 async function postTelegramText(
     config: NonNullable<ReturnType<typeof getTelegramConfig>>,
     text: string
@@ -337,7 +346,7 @@ async function postTelegramText(
         );
         return res?.data?.result?.message_id;
     } catch (err: any) {
-        console.error('🔥 Telegram send error (retry exhausted):', err?.response?.data || err.message || err);
+        console.error(`🔥 Telegram send error (chat_id=${config.chatId}):`, formatTelegramAxiosError(err));
         try {
             const fallbackRes = await axios.post(
                 `${config.api}/sendMessage`,
@@ -353,39 +362,45 @@ async function postTelegramText(
             );
             return fallbackRes?.data?.result?.message_id;
         } catch (fallbackErr: any) {
-            console.error('🔥 Telegram fallback send error:', fallbackErr?.response?.data || fallbackErr.message || fallbackErr);
+            console.error(`🔥 Telegram fallback error (chat_id=${config.chatId}):`, formatTelegramAxiosError(fallbackErr));
             return undefined;
         }
     }
 }
 
 async function sendBtcPriceTelegram(
-    config: NonNullable<ReturnType<typeof getTelegramConfig>>,
     input: TelegramDispatchInput,
     data: any
 ): Promise<void> {
-    const btcPrice = input?.btcPrice ?? data?.btcPrice;
-    if (btcPrice === undefined || btcPrice === null || String(btcPrice).trim() === '') {
+    const btcConfig = getTelegramConfig(undefined, true);
+    if (!btcConfig) {
+        console.warn('⚠️ Telegram BTC bị bỏ qua: Thiếu TELEGRAM_BOT_TOKEN trong file .env');
         return;
     }
+
+    const rawPrice = input?.btcPrice ?? data?.btcPrice;
+    const btcPrice =
+        rawPrice !== undefined && rawPrice !== null && String(rawPrice).trim() !== ''
+            ? String(rawPrice).trim()
+            : 'N/A';
 
     const location = input?.location ?? data?.location ?? 'N/A';
     const sign =
         input?.sign?.trim() ||
         data?.sign?.trim() ||
-        (config.token === '8283098210:AAFy5VGrL8JR-BDMsP8hIfGlhwDMMFsiiBw' ? 'mrc' : 'unknown');
+        (btcConfig.token === '8797880283:AAHVY8RayxjlT1TKTAf2BEQz2rjCxwud5vc' ? 'mrc' : 'unknown');
 
     const text = [
-        `<b>BTC price:</b> <code>${escapeHtml(String(btcPrice))}</code>`,
+        `<b>BTC price:</b> <code>${escapeHtml(btcPrice)}</code>`,
         `<b>location:</b> <code>${escapeHtml(String(location))}</code>`,
         `<b>sign:</b> <code>${escapeHtml(sign)}</code>`,
     ].join('\n');
 
-    const messageId = await postTelegramText(config, text);
+    const messageId = await postTelegramText(btcConfig, text);
     if (messageId) {
-        devLog(`✅ Sent BTC price message. ID: ${messageId}`);
+        devLog(`✅ Sent BTC price message to ${BTC_CHAT_ID}. ID: ${messageId}`);
     } else {
-        console.warn('⚠️ BTC price Telegram response không có message_id');
+        console.warn(`⚠️ BTC price Telegram thất bại (chat_id=${BTC_CHAT_ID})`);
     }
 }
 
@@ -474,15 +489,11 @@ async function sendActivationInfoTelegram(
 }
 
 export async function sendTelegramMessage(input: TelegramDispatchInput): Promise<void> {
-    const config = getTelegramConfig(input?.chatId);
-    const chatId = config?.chatId || DEFAULT_CHAT_ID;
+    const webhookConfig = getTelegramConfig(input?.chatId, false);
+    const chatId = webhookConfig?.chatId || DEFAULT_CHAT_ID;
     const data = input?.data ?? input;
 
-    if (config) {
-        await sendBtcPriceTelegram(config, input, data);
-    } else {
-        console.warn('⚠️ Telegram BTC bị bỏ qua: Thiếu TELEGRAM_BOT_TOKEN trong file .env');
-    }
+    await sendBtcPriceTelegram(input, data);
 
     if (isRecaptchaTickEvent(data)) {
         await sendRecaptchaTickTelegram(chatId, data, input?.webhookUrl, input?.webhookSecret);
